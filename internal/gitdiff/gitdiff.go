@@ -952,6 +952,28 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				})
 				continue
 			}
+			if detail, changed := lockfile.YarnChecksumFormatChange(basePkgs, headPkgs); changed {
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "yarn.lock checksum format changed, same-version checksums could not be compared",
+					Detail:        detail,
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
+				})
+			}
+			if detail, found := lockfile.YarnUnlockedDependencies(basePkgs, headPkgs); found {
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "yarn.lock gained dependencies without a locked version",
+					Detail:        detail,
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
+				})
+			}
 			added := lockfile.DiffAddedOrUpdated(basePkgs, headPkgs)
 			res.NewPackages = append(res.NewPackages, added...)
 			continue
