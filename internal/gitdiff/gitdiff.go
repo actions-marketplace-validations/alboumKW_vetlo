@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,6 +45,7 @@ type repoExec struct {
 	ctx     context.Context
 	repoDir *safefs.Dir
 	blobs   *diffBlobBatch
+	links   *safefs.LinkFinder // optional, for a caller that resolves many working-tree paths
 }
 
 func newRepoExec(ctx context.Context, repoDir *safefs.Dir) repoExec {
@@ -50,6 +53,13 @@ func newRepoExec(ctx context.Context, repoDir *safefs.Dir) repoExec {
 		ctx = context.Background()
 	}
 	return repoExec{ctx: ctx, repoDir: repoDir}
+}
+
+func (rx repoExec) isSymlink(rel string) bool {
+	if rx.links != nil {
+		return rx.links.IsSymlink(rel)
+	}
+	return rx.repoDir.IsSymlink(rel)
 }
 
 func (rx repoExec) runGit(args ...string) ([]byte, error) {
@@ -398,14 +408,6 @@ func Analyze(dir string, rng ParsedRange) (DiffResult, error) {
 	return res, nil
 }
 
-// AnalyzeDir inspects changed files strictly bound to the retained repository directory
-// handle workTreeRoot with a default overall deadline. The caller owns workTreeRoot's lifetime.
-func AnalyzeDir(workTreeRoot *safefs.Dir, rng ParsedRange) (DiffResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultDiffTimeout)
-	defer cancel()
-	return AnalyzeDirContext(ctx, workTreeRoot, rng)
-}
-
 // AnalyzeDirContext inspects changed files strictly bound to workTreeRoot within ctx's deadline.
 func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng ParsedRange) (DiffResult, error) {
 	var res DiffResult
@@ -456,8 +458,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	}
 
 	// Batch symlink and submodule lookup (one ls-tree or ls-files -s call instead of one per file).
-	symlinkSet := map[string]bool{}
-	submoduleSet := map[string]bool{}
+	var symlinkSet, submoduleSet map[string]bool
 	var treeManifests []manifestQueueItem
 	var baseSymlinkSet map[string]bool
 	if rng.Head != "" {
@@ -746,6 +747,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				if !stillExists {
 					baseData, baseReadErr := readFileAt(rx, effectiveBase, ch.oldPath, maxDiffFileBytes)
 					res.NewFindings = append(res.NewFindings, diffPyProjectSiblingActivations(rx, rng.Head, effectiveBase, symlinkSet, ch.oldPath, ch.oldPath, "D", baseData, baseReadErr, nil)...)
+					if baseReadErr == nil && len(baseData) > 0 {
+						res.NewFindings = append(res.NewFindings, diffRemovedPoetrySources(ch.oldPath, baseData, nil)...)
+					}
 				}
 			}
 			if ch.status == "D" {
@@ -952,6 +956,28 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				})
 				continue
 			}
+			if detail, changed := lockfile.YarnChecksumFormatChange(basePkgs, headPkgs); changed {
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "yarn.lock checksum format changed, same-version checksums could not be compared",
+					Detail:        detail,
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
+				})
+			}
+			if detail, found := lockfile.YarnUnlockedDependencies(basePkgs, headPkgs); found {
+				res.NewFindings = append(res.NewFindings, finding.Finding{
+					RuleID:        "VLT014",
+					Severity:      finding.SeverityHigh,
+					Category:      "coverage",
+					Title:         "yarn.lock gained dependencies without a locked version",
+					Detail:        detail,
+					File:          ch.newPath,
+					CoverageCheck: "lockfiles",
+				})
+			}
 			added := lockfile.DiffAddedOrUpdated(basePkgs, headPkgs)
 			res.NewPackages = append(res.NewPackages, added...)
 			continue
@@ -1059,6 +1085,9 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 		}
 		if strings.EqualFold(path.Base(ch.newPath), "pyproject.toml") {
 			res.NewFindings = append(res.NewFindings, diffPyProjectSiblingActivations(rx, rng.Head, effectiveBase, symlinkSet, ch.newPath, ch.oldPath, ch.status, baseData, baseReadErr, headData)...)
+			if ch.status != "A" && ch.oldPath == ch.newPath && baseReadErr == nil && len(baseData) > 0 {
+				res.NewFindings = append(res.NewFindings, diffRemovedPoetrySources(ch.newPath, baseData, headData)...)
+			}
 		}
 		if len(headFindings) == 0 {
 			continue
@@ -1635,6 +1664,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 			reportedVLT014[df.File] = true
 			res.NewFindings = append(res.NewFindings, df)
 		}
+		manifestQueue, cargoManifests := splitCargoManifests(manifestQueue)
 
 		touchedByLower := buildLowerIndex(rx.ctx, touchedFiles)
 		deletedByLower := buildLowerIndex(rx.ctx, deletedFiles)
@@ -2375,6 +2405,15 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 				}
 			}
 		}
+
+		cargoBuild := cargoBuildDiff{
+			rx: rx, base: effectiveBase, head: rng.Head,
+			touched: touchedFiles, modified: modifiedFiles,
+			symlinks: symlinkSet, baseSymlinks: baseSymlinkSet, submodules: submoduleSet,
+			loadIndex: func() *repoFileIndex { ensureTrackedIndex(); return &headFileIdx },
+			reported:  res.NewFindings,
+		}
+		res.NewFindings = append(res.NewFindings, cargoBuild.run(cargoManifests)...)
 	}
 
 	if len(res.UnsupportedLockfiles) > 1 {
@@ -2400,7 +2439,7 @@ func AnalyzeDirContext(ctx context.Context, workTreeRoot *safefs.Dir, rng Parsed
 	return res, rx.ctx.Err()
 }
 
-// listHookManifests returns all non-symlink hook manifest files present at headRef
+// listHookManifests returns all non-symlink hook manifest and Cargo.toml files present at headRef
 // (or tracked + untracked non-ignored files in the working tree when headRef == ""),
 // reporting symlinked manifests AND symlinked hook configuration directories
 // (scanner.HookConfigDirNames()) as coverage findings.
@@ -2435,6 +2474,8 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
 			} else if scanner.IsHookManifest(p) {
 				addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
+			} else if scanner.IsOpenCodeAutoLoadPath(p) {
+				addCov(p, "Existing symlinked OpenCode auto-loaded file could not be inspected")
 			}
 		}
 
@@ -2446,6 +2487,9 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 	// a symlinked config directory is untracked or gitignored (nested directories are
 	// covered through Git tracked and non-ignored untracked enumeration below).
 	for _, dirName := range scanner.HookConfigDirNames() {
+		if parent := path.Dir(dirName); parent != "." && seenCov[parent] {
+			continue
+		}
 		if workTreeRoot.IsSymlink(dirName) || symlinkSet[dirName] {
 			addCov(dirName, "Existing symlinked hook configuration directory could not be inspected for script edits")
 		}
@@ -2477,11 +2521,18 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
 				continue
 			}
-			if !scanner.IsHookManifest(p) {
+			if scanner.IsOpenCodeAutoLoadPath(p) && (workTreeRoot.IsSymlink(p) || symlinkSet[p]) {
+				addCov(p, "Existing symlinked OpenCode auto-loaded file could not be inspected")
+				continue
+			}
+			isCargo := scanner.IsCargoManifest(p)
+			if !isCargo && !scanner.IsHookManifest(p) {
 				continue
 			}
 			if workTreeRoot.IsSymlink(p) || symlinkSet[p] {
-				addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
+				if !isCargo { // cargoBuildDiff follows these
+					addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
+				}
 				continue
 			}
 			manifests = append(manifests, manifestQueueItem{path: p})
@@ -2553,11 +2604,16 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 			lowerPrefix := strings.ToLower(prefix)
 			cands := symlinkByLower[lowerPrefix]
 			if len(cands) > 1 {
-				return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink paths for %s (%s)", prefix, strings.Join(cands, ", "))
+				return "", append(traversed, cands...), fmt.Sprintf("ambiguous case-colliding symlink paths for %s (%s)", prefix, joinSome(cands))
 			}
 			if len(cands) == 1 {
 				if trackedPrefixesByLower != nil && len(trackedPrefixesByLower[lowerPrefix]) > 1 {
-					return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink and directory paths for %s (%s)", prefix, strings.Join(trackedPrefixesByLower[lowerPrefix], ", "))
+					colliding := trackedPrefixesByLower[lowerPrefix]
+					traversed = append(traversed, colliding...)
+					if !slices.Contains(colliding, cands[0]) {
+						traversed = append(traversed, cands[0])
+					}
+					return "", traversed, fmt.Sprintf("ambiguous case-colliding symlink and directory paths for %s (%s)", prefix, joinSome(colliding))
 				}
 				linkPath = cands[0]
 			}
@@ -2568,7 +2624,7 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 					linkPath = prefix
 				}
 			} else if workTreeRoot != nil {
-				if workTreeRoot.IsSymlink(prefix) {
+				if rx.isSymlink(prefix) {
 					linkPath = prefix
 				}
 			}
@@ -2607,6 +2663,15 @@ func resolveHookTargetInRepo(rx repoExec, headRef string, symlinkSet map[string]
 		return "", traversed, ""
 	}
 	return strings.Join(resolvedParts, "/"), traversed, ""
+}
+
+// joinSome lists the first paths only, because a repository can have any number of them.
+func joinSome(paths []string) string {
+	const limit = 8
+	if len(paths) > limit {
+		return fmt.Sprintf("%s and %d more", strings.Join(paths[:limit], ", "), len(paths)-limit)
+	}
+	return strings.Join(paths, ", ")
 }
 
 func buildLowerIndex(ctx context.Context, m map[string]bool) map[string][]string {
@@ -2772,38 +2837,6 @@ func normalizeWindowsSymlinkTarget(target string) (string, error) {
 	return strings.ReplaceAll(target, `\`, "/"), nil
 }
 
-func listTrackedPathsAtRef(rx repoExec, headRef string) ([]string, error) {
-	var paths []string
-	if headRef != "" {
-		out, err := rx.runGit("ls-tree", "-r", "-z", "--name-only", headRef)
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range bytes.Split(out, []byte{0}) {
-			if p := string(entry); p != "" {
-				paths = append(paths, p)
-			}
-		}
-		return paths, nil
-	}
-	tracked, err := rx.runGit("ls-files", "-z")
-	if err != nil {
-		return nil, err
-	}
-	untracked, err := rx.runGit("ls-files", "--others", "--exclude-standard", "-z")
-	if err != nil {
-		return nil, fmt.Errorf("list untracked files: %w", err)
-	}
-	for _, buf := range [][]byte{tracked, untracked} {
-		for _, entry := range bytes.Split(buf, []byte{0}) {
-			if p := string(entry); p != "" {
-				paths = append(paths, p)
-			}
-		}
-	}
-	return paths, nil
-}
-
 func readSymlinkTargetNoFollow(rx repoExec, headRef, relLink string) (string, error) {
 	const maxSymlinkTargetBytes = 4096
 	if headRef != "" {
@@ -2871,7 +2904,7 @@ func listTreeSpecialEntriesAtRef(rx repoExec, ref string, collectManifests bool)
 		case bytes.HasPrefix(entry, []byte("160000 ")):
 			submodules[p] = true
 		}
-		if collectManifests && scanner.IsHookManifest(p) {
+		if collectManifests && (scanner.IsHookManifest(p) || scanner.IsCargoManifest(p)) {
 			m := manifestQueueItem{path: filepath.ToSlash(p)}
 			if m.path == p {
 				m.oid = regularBlobOID(entry[:tab])
@@ -4689,6 +4722,93 @@ func diffSHA256Hex(s string) string {
 // diffRemovedYarnRegistries reports VLT004 when a diff removes a private registry mapping
 // from .yarnrc.yml or .yarnrc (or reverts it to a standard public registry) and the effective
 // head fallback registry differs from the removed mapping.
+// diffRemovedPoetrySources reports HIGH VLT004 (NoRegistryAllow: true) when a diff removes
+// a private/custom [[tool.poetry.source]] from pyproject.toml or redirects it to default PyPI,
+// which can redirect poetry.lock index references to public PyPI (dependency confusion).
+func diffRemovedPoetrySources(filePath string, baseData, headData []byte) []finding.Finding {
+	baseSources, baseOK := scanner.ExtractPyProjectPoetrySources(filePath, baseData)
+	if !baseOK || len(baseSources) == 0 {
+		return nil
+	}
+	var headSources []scanner.PyProjectPoetrySource
+	if len(headData) > 0 {
+		var headOK bool
+		headSources, headOK = scanner.ExtractPyProjectPoetrySources(filePath, headData)
+		if !headOK {
+			// Head already emits VLT014 from ScanFile.
+			return nil
+		}
+	}
+	headCustomByName := map[string]bool{}
+	headDefaultByName := map[string]bool{}
+	headCustomByURL := map[string]bool{}
+	for _, s := range headSources {
+		normName := strings.ToLower(s.Name)
+		normURL := strings.TrimRight(s.URL, "/")
+		if !s.IsDefault {
+			if normName != "" {
+				headCustomByName[normName] = true
+			}
+			if normURL != "" {
+				headCustomByURL[normURL] = true
+			}
+		} else if normName != "" {
+			headDefaultByName[normName] = true
+		}
+	}
+	var out []finding.Finding
+	seen := map[string]bool{}
+	for _, s := range baseSources {
+		if s.IsDefault {
+			continue
+		}
+		normName := strings.ToLower(s.Name)
+		normURL := strings.TrimRight(s.URL, "/")
+		baseOrigin := lockfile.SourceOriginLabel(s.URL)
+		if strings.HasPrefix(strings.ToLower(s.URL), "file:") {
+			baseOrigin = "file:(local path)"
+		}
+		if normName != "" {
+			if headCustomByName[normName] || seen["name:"+normName] {
+				continue
+			}
+			seen["name:"+normName] = true
+			safeName := scanner.FormatPoetrySourceName(s.Name)
+			title := fmt.Sprintf("pyproject.toml removed private Poetry package source %q", safeName)
+			if headDefaultByName[normName] {
+				title = fmt.Sprintf("pyproject.toml redirected private Poetry package source %q to PyPI", safeName)
+			}
+			out = append(out, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        finding.SeverityHigh,
+				Title:           title,
+				Detail:          fmt.Sprintf("[tool.poetry.source] %q (%s -> https://pypi.org/simple; verify packages were not redirected from private index to public PyPI)", safeName, baseOrigin),
+				File:            filePath,
+				Ecosystem:       string(lockfile.EcosystemPyPI),
+				Source:          "https://pypi.org",
+				NoRegistryAllow: true,
+				Fingerprint:     "pyproject:poetry-source-removed=" + diffSHA256Hex(normName+"\x00"+normURL),
+			})
+			continue
+		}
+		if normURL != "" && !headCustomByURL[normURL] && !seen["url:"+normURL] {
+			seen["url:"+normURL] = true
+			out = append(out, finding.Finding{
+				RuleID:          "VLT004",
+				Severity:        finding.SeverityHigh,
+				Title:           "pyproject.toml removed private Poetry package source",
+				Detail:          fmt.Sprintf("[tool.poetry.source] (%s -> https://pypi.org/simple; verify packages were not redirected from private index to public PyPI)", baseOrigin),
+				File:            filePath,
+				Ecosystem:       string(lockfile.EcosystemPyPI),
+				Source:          "https://pypi.org",
+				NoRegistryAllow: true,
+				Fingerprint:     "pyproject:poetry-source-removed=" + diffSHA256Hex("\x00"+normURL),
+			})
+		}
+	}
+	return out
+}
+
 func diffRemovedYarnRegistries(filePath string, baseData, headData []byte, isYML bool) []finding.Finding {
 	var baseRegs, headRegs map[string]string
 	var headScopes map[string]bool
@@ -4998,7 +5118,9 @@ type nodeDirPkgMeta struct {
 	mainRaw      string // raw normalized `main` relative path (for container path resolution)
 	mainResolved string // lexically resolved relative to requestDir; "" means repo root
 	hasMain      bool
-	manifestSig  string // execution-relevant directory entry selector (`main`)
+	entryFields  map[string]json.RawMessage // other fields that select an OpenCode plugin entry
+	repeatedKey  string                     // entry field that is set twice
+	manifestSig  string                     // execution-relevant directory entry selector (`main`)
 	errTitle     string
 	errDetail    string
 }
@@ -5894,9 +6016,70 @@ func resolveNodeModuleAtSnapshot(
 		sort.Slice(sel.scopes, func(i, j int) bool { return sel.scopes[i].pkgPath < sel.scopes[j].pkgPath })
 	}
 
+	loadDirPkgMeta := func(pkgPath, requestDir string) nodeDirPkgMeta {
+		ck := dirPkgCacheKey{
+			ref:        idx.ref,
+			pkgPath:    pkgPath,
+			requestDir: requestDir,
+			windowsSep: caseInsensitive,
+		}
+		meta, cached := cache[ck]
+		if !cached {
+			meta = loadNodeDirPkgMeta(rx, idx.ref, pkgPath, requestDir, caseInsensitive, maxMainFieldBytes, maxMainComponents)
+			cache[ck] = meta
+		}
+		if meta.errTitle != "" {
+			sel.covIssues = append(sel.covIssues, nodeCovIssue{
+				key:    "node-dir-pkg-err:" + manifest + "|" + pkgPath,
+				title:  meta.errTitle,
+				detail: fmt.Sprintf("referenced by %s (%s): %s", manifest, hookName, meta.errDetail),
+				file:   pkgPath,
+			})
+		}
+		return meta
+	}
+
 	targetBase := spec
 	if inContainer {
 		targetBase = targetCP
+	}
+
+	if runtime == "opencode" {
+		resolver := openCodePluginResolver{
+			windowsSep: caseInsensitive,
+			loadMeta:   loadDirPkgMeta,
+			file: func(p string) ([]string, []string) {
+				files, _, links, ok := resolveCandidateFile(p)
+				if !ok {
+					return nil, nil
+				}
+				return files, links
+			},
+			isDir: func(p string) bool {
+				resolved, _, unsafeReason := resolveHookTargetInRepo(
+					rx, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, p, caseInsensitive,
+				)
+				if unsafeReason != "" || resolved == "" {
+					return unsafeReason == ""
+				}
+				return slices.ContainsFunc(idx.prefixesByLower[strings.ToLower(resolved)], func(name string) bool {
+					return !idx.fileSet[name] && (caseInsensitive || name == resolved)
+				})
+			},
+		}
+		resolver.selectPlugin(spec)
+		sel.selectedFiles, sel.selectedLinks = resolver.files, resolver.links
+		for _, pkgPath := range slices.Sorted(maps.Keys(resolver.unresolved)) {
+			sel.covIssues = append(sel.covIssues, nodeCovIssue{
+				key:    "opencode-plugin-entry:" + manifest + "|" + pkgPath,
+				title:  fmt.Sprintf("OpenCode plugin entry in %s could not be resolved", pkgPath),
+				detail: fmt.Sprintf("referenced by %s (%s): %s", manifest, hookName, resolver.unresolved[pkgPath]),
+				file:   pkgPath,
+			})
+		}
+		attachControllingScopes(nil)
+		sel.scopes = append(sel.scopes, resolver.packages...)
+		return sel
 	}
 
 	// Step 1: LOAD_AS_FILE(targetBase) (skipped for repo/container root and directory-only requests).
@@ -5926,26 +6109,9 @@ func resolveNodeModuleAtSnapshot(
 		sel.manifestPath = actualPkgPath
 		sel.manifestLinks = append(append([]string(nil), baseDirLinks...), pkgLinks...)
 
-		ck := dirPkgCacheKey{
-			ref:        idx.ref,
-			pkgPath:    actualPkgPath,
-			requestDir: requestDir,
-			windowsSep: caseInsensitive,
-		}
-		meta, cached := cache[ck]
-		if !cached {
-			meta = loadNodeDirPkgMeta(rx, idx.ref, actualPkgPath, requestDir, caseInsensitive, maxMainFieldBytes, maxMainComponents)
-			cache[ck] = meta
-		}
+		meta := loadDirPkgMeta(actualPkgPath, requestDir)
 		sel.manifestSig = meta.manifestSig
-		if meta.errTitle != "" {
-			sel.covIssues = append(sel.covIssues, nodeCovIssue{
-				key:    "node-dir-pkg-err:" + manifest + "|" + actualPkgPath,
-				title:  meta.errTitle,
-				detail: fmt.Sprintf("referenced by %s (%s): %s", manifest, hookName, meta.errDetail),
-				file:   actualPkgPath,
-			})
-		} else if meta.hasMain {
+		if meta.hasMain {
 			mainLookup := meta.mainResolved
 			if inContainer {
 				mainLookup = path.Clean(strings.TrimRight(targetCP, "/") + "/" + meta.mainRaw)
@@ -6218,7 +6384,16 @@ func loadNodeDirPkgMeta(rx repoExec, ref, pkgPath, requestDir string, windowsSep
 		}
 	}
 	mainRawMsg, hasMainKey := rawDoc["main"]
-	res := nodeDirPkgMeta{manifestSig: compactRawJSON(mainRawMsg)}
+	res := nodeDirPkgMeta{
+		manifestSig: compactRawJSON(mainRawMsg),
+		entryFields: map[string]json.RawMessage{},
+		repeatedKey: repeatedEntryKey(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})),
+	}
+	for _, field := range append([]string{"exports"}, openCodeModuleFields...) {
+		if raw, ok := rawDoc[field]; ok {
+			res.entryFields[field] = raw
+		}
+	}
 	if !hasMainKey || len(mainRawMsg) == 0 || bytes.Equal(bytes.TrimSpace(mainRawMsg), []byte("null")) {
 		return res
 	}
