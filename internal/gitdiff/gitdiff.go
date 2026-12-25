@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -2473,6 +2474,8 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
 			} else if scanner.IsHookManifest(p) {
 				addCov(p, "Existing symlinked hook manifest could not be inspected for script edits")
+			} else if scanner.IsOpenCodeAutoLoadPath(p) {
+				addCov(p, "Existing symlinked OpenCode auto-loaded file could not be inspected")
 			}
 		}
 
@@ -2484,6 +2487,9 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 	// a symlinked config directory is untracked or gitignored (nested directories are
 	// covered through Git tracked and non-ignored untracked enumeration below).
 	for _, dirName := range scanner.HookConfigDirNames() {
+		if parent := path.Dir(dirName); parent != "." && seenCov[parent] {
+			continue
+		}
 		if workTreeRoot.IsSymlink(dirName) || symlinkSet[dirName] {
 			addCov(dirName, "Existing symlinked hook configuration directory could not be inspected for script edits")
 		}
@@ -2513,6 +2519,10 @@ func listHookManifests(rx repoExec, headRef string, symlinkSet map[string]bool, 
 			seen[p] = true
 			if scanner.IsHookConfigDir(p) && (workTreeRoot.IsSymlink(p) || symlinkSet[p]) {
 				addCov(p, "Existing symlinked hook configuration directory could not be inspected for script edits")
+				continue
+			}
+			if scanner.IsOpenCodeAutoLoadPath(p) && (workTreeRoot.IsSymlink(p) || symlinkSet[p]) {
+				addCov(p, "Existing symlinked OpenCode auto-loaded file could not be inspected")
 				continue
 			}
 			isCargo := scanner.IsCargoManifest(p)
@@ -5108,7 +5118,9 @@ type nodeDirPkgMeta struct {
 	mainRaw      string // raw normalized `main` relative path (for container path resolution)
 	mainResolved string // lexically resolved relative to requestDir; "" means repo root
 	hasMain      bool
-	manifestSig  string // execution-relevant directory entry selector (`main`)
+	entryFields  map[string]json.RawMessage // other fields that select an OpenCode plugin entry
+	repeatedKey  string                     // entry field that is set twice
+	manifestSig  string                     // execution-relevant directory entry selector (`main`)
 	errTitle     string
 	errDetail    string
 }
@@ -6004,9 +6016,70 @@ func resolveNodeModuleAtSnapshot(
 		sort.Slice(sel.scopes, func(i, j int) bool { return sel.scopes[i].pkgPath < sel.scopes[j].pkgPath })
 	}
 
+	loadDirPkgMeta := func(pkgPath, requestDir string) nodeDirPkgMeta {
+		ck := dirPkgCacheKey{
+			ref:        idx.ref,
+			pkgPath:    pkgPath,
+			requestDir: requestDir,
+			windowsSep: caseInsensitive,
+		}
+		meta, cached := cache[ck]
+		if !cached {
+			meta = loadNodeDirPkgMeta(rx, idx.ref, pkgPath, requestDir, caseInsensitive, maxMainFieldBytes, maxMainComponents)
+			cache[ck] = meta
+		}
+		if meta.errTitle != "" {
+			sel.covIssues = append(sel.covIssues, nodeCovIssue{
+				key:    "node-dir-pkg-err:" + manifest + "|" + pkgPath,
+				title:  meta.errTitle,
+				detail: fmt.Sprintf("referenced by %s (%s): %s", manifest, hookName, meta.errDetail),
+				file:   pkgPath,
+			})
+		}
+		return meta
+	}
+
 	targetBase := spec
 	if inContainer {
 		targetBase = targetCP
+	}
+
+	if runtime == "opencode" {
+		resolver := openCodePluginResolver{
+			windowsSep: caseInsensitive,
+			loadMeta:   loadDirPkgMeta,
+			file: func(p string) ([]string, []string) {
+				files, _, links, ok := resolveCandidateFile(p)
+				if !ok {
+					return nil, nil
+				}
+				return files, links
+			},
+			isDir: func(p string) bool {
+				resolved, _, unsafeReason := resolveHookTargetInRepo(
+					rx, idx.ref, idx.symlinkSet, idx.symlinkByLower, idx.prefixesByLower, p, caseInsensitive,
+				)
+				if unsafeReason != "" || resolved == "" {
+					return unsafeReason == ""
+				}
+				return slices.ContainsFunc(idx.prefixesByLower[strings.ToLower(resolved)], func(name string) bool {
+					return !idx.fileSet[name] && (caseInsensitive || name == resolved)
+				})
+			},
+		}
+		resolver.selectPlugin(spec)
+		sel.selectedFiles, sel.selectedLinks = resolver.files, resolver.links
+		for _, pkgPath := range slices.Sorted(maps.Keys(resolver.unresolved)) {
+			sel.covIssues = append(sel.covIssues, nodeCovIssue{
+				key:    "opencode-plugin-entry:" + manifest + "|" + pkgPath,
+				title:  fmt.Sprintf("OpenCode plugin entry in %s could not be resolved", pkgPath),
+				detail: fmt.Sprintf("referenced by %s (%s): %s", manifest, hookName, resolver.unresolved[pkgPath]),
+				file:   pkgPath,
+			})
+		}
+		attachControllingScopes(nil)
+		sel.scopes = append(sel.scopes, resolver.packages...)
+		return sel
 	}
 
 	// Step 1: LOAD_AS_FILE(targetBase) (skipped for repo/container root and directory-only requests).
@@ -6036,26 +6109,9 @@ func resolveNodeModuleAtSnapshot(
 		sel.manifestPath = actualPkgPath
 		sel.manifestLinks = append(append([]string(nil), baseDirLinks...), pkgLinks...)
 
-		ck := dirPkgCacheKey{
-			ref:        idx.ref,
-			pkgPath:    actualPkgPath,
-			requestDir: requestDir,
-			windowsSep: caseInsensitive,
-		}
-		meta, cached := cache[ck]
-		if !cached {
-			meta = loadNodeDirPkgMeta(rx, idx.ref, actualPkgPath, requestDir, caseInsensitive, maxMainFieldBytes, maxMainComponents)
-			cache[ck] = meta
-		}
+		meta := loadDirPkgMeta(actualPkgPath, requestDir)
 		sel.manifestSig = meta.manifestSig
-		if meta.errTitle != "" {
-			sel.covIssues = append(sel.covIssues, nodeCovIssue{
-				key:    "node-dir-pkg-err:" + manifest + "|" + actualPkgPath,
-				title:  meta.errTitle,
-				detail: fmt.Sprintf("referenced by %s (%s): %s", manifest, hookName, meta.errDetail),
-				file:   actualPkgPath,
-			})
-		} else if meta.hasMain {
+		if meta.hasMain {
 			mainLookup := meta.mainResolved
 			if inContainer {
 				mainLookup = path.Clean(strings.TrimRight(targetCP, "/") + "/" + meta.mainRaw)
@@ -6328,7 +6384,16 @@ func loadNodeDirPkgMeta(rx repoExec, ref, pkgPath, requestDir string, windowsSep
 		}
 	}
 	mainRawMsg, hasMainKey := rawDoc["main"]
-	res := nodeDirPkgMeta{manifestSig: compactRawJSON(mainRawMsg)}
+	res := nodeDirPkgMeta{
+		manifestSig: compactRawJSON(mainRawMsg),
+		entryFields: map[string]json.RawMessage{},
+		repeatedKey: repeatedEntryKey(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})),
+	}
+	for _, field := range append([]string{"exports"}, openCodeModuleFields...) {
+		if raw, ok := rawDoc[field]; ok {
+			res.entryFields[field] = raw
+		}
+	}
 	if !hasMainKey || len(mainRawMsg) == 0 || bytes.Equal(bytes.TrimSpace(mainRawMsg), []byte("null")) {
 		return res
 	}

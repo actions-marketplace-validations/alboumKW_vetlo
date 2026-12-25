@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -34,7 +35,7 @@ type HookRef struct {
 	CaseInsensitive             bool
 	NodeModule                  bool
 	NodeDirOnly                 bool
-	NodeRuntime                 string // "", "node", "ts-node", "tsx", "bun", "bun-preload"
+	NodeRuntime                 string // "", "node", "ts-node", "tsx", "bun", "bun-preload", "opencode"
 	NodeBaseDir                 string // physical working directory resolved before Node lexical spec normalization
 	NodeSpec                    string // raw Node module specifier relative to NodeBaseDir
 	NodeFallback                bool
@@ -244,6 +245,13 @@ var hookConfigDirNames = []string{
 	".cargo",
 	".gemini",
 	".yarn",
+	".codex",
+	".opencode",
+	".opencode/plugin",
+	".opencode/plugins",
+	".opencode/tool",
+	".opencode/tools",
+	".zed",
 }
 
 var hookConfigDirNameSet = map[string]bool{
@@ -254,6 +262,9 @@ var hookConfigDirNameSet = map[string]bool{
 	".cargo":        true,
 	".gemini":       true,
 	".yarn":         true,
+	".codex":        true,
+	".opencode":     true,
+	".zed":          true,
 }
 
 // HookConfigDirNames returns the list of top-level hook configuration directory names
@@ -266,11 +277,12 @@ func HookConfigDirNames() []string {
 
 // IsHookConfigDir reports whether relPath is a configuration directory whose symlink
 // redirection can hide automatic execution manifests (.vscode, .claude, .cursor,
-// .devcontainer, .cargo, .gemini).
+// .devcontainer, .cargo, .gemini, .yarn, .codex, .opencode, .zed).
 func IsHookConfigDir(relPath string) bool {
 	norm := filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
-	base := strings.ToLower(filepath.Base(norm))
-	return hookConfigDirNameSet[base]
+	lower := strings.ToLower(strings.TrimSuffix(norm, "/"))
+	base := path.Base(lower)
+	return hookConfigDirNameSet[base] || isOpenCodeAutoLoadDir(lower)
 }
 
 // IsHookManifest reports whether relPath is a manifest that can declare automatic
@@ -287,6 +299,7 @@ func IsHookManifest(relPath string) bool {
 		isClaudeSettingsPath(lower) ||
 		isGeminiSettingsPath(lower) ||
 		isGeminiEnvPath(lower) ||
+		isAgentConfigPath(lower, base) ||
 		isDevcontainerPath(lower, base) ||
 		isNPMRCPath(base) ||
 		isYarnRCYMLPath(base) ||
@@ -863,6 +876,41 @@ func ExtractHookRefsWithOptions(manifestRelPath string, data []byte, opts HookEx
 			refCountExceeded: func() bool { return refCountExceeded },
 		}
 		extractGeminiSettingsHookRefs(sink, raw, baseDir)
+
+	case isAgentConfigPath(lower, base):
+		cfg, err := parseAgentConfig(norm, data)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", norm, err)
+		}
+		sink := &vsCodeHookSink{
+			norm:            norm,
+			opts:            opts,
+			addCmd:          addCmd,
+			addArgs:         addArgs,
+			extractRiskyEnv: extractRiskyEnvTargets,
+			addDirectTarget: func(ruleID, trigger, hookName, targetPath string, caseInsensitive bool) {
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath}}, nil, caseInsensitive)
+			},
+			addNodeModuleTarget: func(ruleID, trigger, hookName, targetPath string, dirOnly, caseInsensitive bool) {
+				// OpenCode is the only tool here that loads modules by path. It runs on Bun and
+				// has its own rules for the entry file of a plugin directory.
+				recordTargets(ruleID, trigger, hookName, []extractedTarget{{path: targetPath, nodeModule: true, nodeDirOnly: dirOnly, nodeRuntime: "opencode"}}, nil, caseInsensitive)
+			},
+			setCoverageErr: func(err error) {
+				if err != nil && coverageErr == nil {
+					coverageErr = err
+				}
+			},
+			refCountExceeded: func() bool { return refCountExceeded },
+		}
+		extractAgentConfigHookRefs(sink, cfg)
+		refs = slices.DeleteFunc(refs, func(ref HookRef) bool {
+			fromFile := strings.Contains(ref.TargetPath, openCodeFileText)
+			if fromFile {
+				sink.setCoverageErr(fmt.Errorf("%s: %s runs a path that another file names", cfg.file, ref.HookName))
+			}
+			return fromFile
+		})
 
 	case isGeminiEnvPath(lower):
 		baseDir := geminiWorkspaceRoot(norm)
@@ -2812,6 +2860,7 @@ func extractLocalScriptTargetsFromArgs(args []string, baseDir, wsRoot string, ex
 		nodeRuntime := nodeRuntimeKind(baseCmd)
 		consumedBunRun := false
 		isShell := baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash" || baseCmd == "cmd" || baseCmd == "pwsh" || baseCmd == "powershell"
+		isPosixShell := baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash"
 		expectScript := true
 		effBaseDir := baseDir
 		if effBaseDir == "." {
@@ -2937,7 +2986,7 @@ func extractLocalScriptTargetsFromArgs(args []string, baseDir, wsRoot string, ex
 						continue
 					}
 				}
-				if lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command" {
+				if !isPosixShell && (lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command") {
 					expectScript = false
 					j++
 				} else if (baseCmd == "pwsh" || baseCmd == "powershell") && (lowerFlag == "-executionpolicy" || lowerFlag == "-ep") {
@@ -3231,6 +3280,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 	cdEndFlags := false
 	expectInlineShell := false
 	inShellCmd := false
+	inPosixShell := false
 	skipNextArg := false
 	atCmdStart := true
 	expectRedirTarget := false
@@ -3393,6 +3443,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 			cdEndFlags = false
 			expectInlineShell = false
 			inShellCmd = false
+			inPosixShell = false
 			skipNextArg = false
 			expectRedirTarget = false
 			expectStdinRedirTarget = false
@@ -3566,6 +3617,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 						nodeRuntime = nodeRuntimeKind(baseCmd)
 						consumedBunRun = false
 						inShellCmd = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash" || baseCmd == "cmd" || baseCmd == "pwsh" || baseCmd == "powershell"
+						inPosixShell = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash"
 					}
 				} else {
 					expectScript = false
@@ -3618,6 +3670,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 				nodeRuntime = nodeRuntimeKind(baseCmd)
 				consumedBunRun = false
 				inShellCmd = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash" || baseCmd == "cmd" || baseCmd == "pwsh" || baseCmd == "powershell"
+				inPosixShell = baseCmd == "sh" || baseCmd == "bash" || baseCmd == "zsh" || baseCmd == "dash"
 				if inShellCmd {
 					for _, st := range pendingStdinTargets {
 						recordShellStdinTarget(st)
@@ -3675,7 +3728,7 @@ func extractLocalScriptTargetsFromTokens(tokens []shellToken, baseDir, wsRoot st
 						continue
 					}
 				}
-				if lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command" {
+				if !inPosixShell && (lowerFlag == "-e" || lowerFlag == "--eval" || lowerFlag == "-c" || lowerFlag == "-p" || lowerFlag == "-m" || lowerFlag == "-command") {
 					expectScript = false
 					nodeRuntime = ""
 					skipNextArg = true
