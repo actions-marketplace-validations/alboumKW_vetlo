@@ -209,6 +209,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	var jobs []scanJob
 	filesByLower := map[string][]string{}
 	symlinksByLower := map[string][]string{}
+	dirsByLower := map[string][]string{}
 	var walk func(cur *safefs.Dir, prefix string) error
 	walk = func(cur *safefs.Dir, prefix string) error {
 		entries, err := cur.ReadEntries()
@@ -254,9 +255,13 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 
 			if ent.Kind == safefs.EntryDir {
 				if name == ".git" {
+					low := strings.ToLower(norm)
+					dirsByLower[low] = append(dirsByLower[low], norm)
 					continue
 				}
 				if opts.SkipInstalledDeps && reportedSkipDirs[name] {
+					low := strings.ToLower(norm)
+					dirsByLower[low] = append(dirsByLower[low], norm)
 					res.SkippedDirs = append(res.SkippedDirs, norm)
 					continue
 				}
@@ -287,6 +292,8 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 				if subErr != nil {
 					return fmt.Errorf("traverse %s: %w", norm, subErr)
 				}
+				low := strings.ToLower(norm)
+				dirsByLower[low] = append(dirsByLower[low], norm)
 				walkErr := walk(sub, norm)
 				_ = sub.Close()
 				if walkErr != nil {
@@ -401,6 +408,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var yarnEnvQueue []yarnEnvTargetSpec
+	var cargoTargets []cargoBuildTarget
 
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -410,6 +418,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 			var localPackages []lockfile.Package
 			var localLocks []string
 			var localYarnEnvTargets []yarnEnvTargetSpec
+			var localCargoTargets []cargoBuildTarget
 
 			for job := range jobCh {
 				data, err := readRegularFileFromRoot(safeDir, filepath.FromSlash(job.relPath), job.maxBytes)
@@ -458,6 +467,8 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 					localYarnEnvTargets = append(localYarnEnvTargets, extractCustomYarnEnvTargetsFromYML(job.relPath, data)...)
 				} else if isYarnEnvFilePath(base) {
 					localYarnEnvTargets = append(localYarnEnvTargets, extractCustomYarnEnvTargetsFromDotEnv(job.relPath, data)...)
+				} else if isCargoManifestPath(base) {
+					localCargoTargets = append(localCargoTargets, cargoBuildTargets(job.relPath, data)...)
 				}
 			}
 
@@ -466,6 +477,7 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 			res.Packages = append(res.Packages, localPackages...)
 			res.Lockfiles = append(res.Lockfiles, localLocks...)
 			yarnEnvQueue = append(yarnEnvQueue, localYarnEnvTargets...)
+			cargoTargets = append(cargoTargets, localCargoTargets...)
 			mu.Unlock()
 		}()
 	}
@@ -634,6 +646,10 @@ func ScanDirWithOptions(safeDir *safefs.Dir, opts ScanOptions) (RepoScanResult, 
 		}
 	}
 
+	if len(cargoTargets) > 0 {
+		res.Findings = append(res.Findings, scanCargoBuildTargets(safeDir, cargoTargets, jobs, res.Findings, filesByLower, symlinksByLower, dirsByLower)...)
+	}
+
 	sort.Strings(res.Lockfiles)
 	res.Packages = lockfile.DeduplicateByFile(res.Packages)
 	return res, nil
@@ -743,6 +759,9 @@ func ScanFile(relPath string, data []byte) []finding.Finding {
 	if base == "build.rs" {
 		out = append(out, scanBuildRS(norm, data)...)
 	}
+	if isCargoManifestPath(base) {
+		out = append(out, scanCargoManifest(norm, data)...)
+	}
 	if isGitHubWorkflowPath(lower) {
 		out = append(out, scanGitHubWorkflow(norm, data)...)
 	}
@@ -791,7 +810,7 @@ func IsSecurityRelevant(norm string) bool {
 	lower := strings.ToLower(filepath.ToSlash(strings.TrimPrefix(norm, "./")))
 	base := strings.ToLower(filepath.Base(lower))
 	if base == "package.json" || base == "package.yaml" || base == "package.json5" || base == "binding.gyp" ||
-		base == "build.rs" || base == ".vetlo.json" || base == ".gitmodules" ||
+		base == "build.rs" || isCargoManifestPath(base) || base == ".vetlo.json" || base == ".gitmodules" ||
 		isPNPMFilePath(base) || isPNPMWorkspacePath(base) || isNPMRCPath(base) ||
 		isYarnRCYMLPath(base) || isYarnRCV1Path(base) || isYarnEnvFilePath(base) || isYarnPnPFilePath(base) ||
 		isPythonBuildScriptPath(base) || isPyProjectTOMLPath(base) ||
